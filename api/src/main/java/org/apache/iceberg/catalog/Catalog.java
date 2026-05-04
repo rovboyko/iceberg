@@ -336,6 +336,19 @@ public interface Catalog {
   default void invalidateTable(TableIdentifier identifier) {}
 
   /**
+   * Register a partition with the catalog if it does not already exist.
+   *
+   * <p>This is intended for catalogs that maintain partition metadata outside of the table's own
+   * manifests (e.g. Hive Metastore), so external tools that rely on that metadata can see newly
+   * written partitions. Catalogs that do not need this default to a no-op.
+   *
+   * @param identifier a table identifier
+   * @param partitionSpec partition column name to value, in the table's partition spec order;
+   *     values are the string form already used in the partition path
+   */
+  default void createPartition(TableIdentifier identifier, Map<String, String> partitionSpec) {}
+
+  /**
    * Register a table with the catalog if it does not exist.
    *
    * <p>For overwrite support, see {@link #registerTable(TableIdentifier, String, boolean)}.

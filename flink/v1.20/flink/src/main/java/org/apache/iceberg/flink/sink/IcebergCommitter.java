@@ -229,7 +229,13 @@ class IcebergCommitter implements Committer<IcebergCommittable> {
     String description = "dynamic partition overwrite";
 
     logCommitSummary(summary, description);
-    commitOperation(dynamicOverwrite, description, newFlinkJobId, operatorId, checkpointId);
+    commitOperation(
+        dynamicOverwrite,
+        pendingResults.values(),
+        description,
+        newFlinkJobId,
+        operatorId,
+        checkpointId);
   }
 
   private void commitDeltaTxn(
@@ -250,7 +256,13 @@ class IcebergCommitter implements Committer<IcebergCommittable> {
       String description = "append";
       logCommitSummary(summary, description);
       // fail all commits as really its only one
-      commitOperation(appendFiles, description, newFlinkJobId, operatorId, checkpointId);
+      commitOperation(
+          appendFiles,
+          pendingResults.values(),
+          description,
+          newFlinkJobId,
+          operatorId,
+          checkpointId);
     } else {
       // To be compatible with iceberg format V2.
       for (Map.Entry<Long, WriteResult> e : pendingResults.entrySet()) {
@@ -274,13 +286,20 @@ class IcebergCommitter implements Committer<IcebergCommittable> {
 
         String description = "rowDelta";
         logCommitSummary(summary, description);
-        commitOperation(rowDelta, description, newFlinkJobId, operatorId, e.getKey());
+        commitOperation(
+            rowDelta,
+            Lists.newArrayList(result),
+            description,
+            newFlinkJobId,
+            operatorId,
+            e.getKey());
       }
     }
   }
 
   private void commitOperation(
       SnapshotUpdate<?> operation,
+      Iterable<WriteResult> writeResults,
       String description,
       String newFlinkJobId,
       String operatorId,
@@ -307,6 +326,8 @@ class IcebergCommitter implements Committer<IcebergCommittable> {
     if (committerMetrics != null) {
       committerMetrics.commitDuration(durationMs);
     }
+
+    SinkUtil.registerPartitions(tableLoader, table, writeResults);
   }
 
   @Override

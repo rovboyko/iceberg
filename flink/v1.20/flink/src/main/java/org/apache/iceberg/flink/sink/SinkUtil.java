@@ -30,10 +30,18 @@ import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.flink.annotation.Internal;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.PartitionField;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Catalog;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.flink.FlinkWriteConf;
+import org.apache.iceberg.flink.TableLoader;
+import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
@@ -146,5 +154,67 @@ public class SinkUtil {
     }
 
     return writeProperties;
+  }
+
+  /**
+   * Notifies the catalog of every unique partition that received data files in the just-committed
+   * snapshot, by calling {@link Catalog#createPartition(TableIdentifier, Map)} once per partition.
+   *
+   * <p>No-op when the table loader has no catalog or identifier (e.g. Hadoop-loaded tables), when
+   * the table is unpartitioned, or when the catalog's {@code createPartition} is the default
+   * no-op. Partitions whose spec includes a non-identity transform are skipped — the hook is meant
+   * for partitions that map directly to a column value. Failures are logged and never thrown so
+   * the Iceberg commit (which has already succeeded) is not affected.
+   */
+  static void registerPartitions(
+      TableLoader tableLoader, Table table, Iterable<WriteResult> writeResults) {
+    Catalog catalog = tableLoader.loadCatalog();
+    TableIdentifier identifier = tableLoader.identifier();
+    if (catalog == null || identifier == null) {
+      return;
+    }
+
+    PartitionSpec currentSpec = table.spec();
+    if (currentSpec.isUnpartitioned()) {
+      return;
+    }
+
+    Set<Map<String, String>> alreadyRegistered = Sets.newHashSet();
+    for (WriteResult result : writeResults) {
+      for (DataFile dataFile : result.dataFiles()) {
+        Map<String, String> partitionSpec =
+            toIdentityPartitionSpec(dataFile.partition(), currentSpec);
+        if (partitionSpec == null || !alreadyRegistered.add(partitionSpec)) {
+          continue;
+        }
+        try {
+          catalog.createPartition(identifier, partitionSpec);
+        } catch (Exception e) {
+          LOG.warn(
+              "Failed to register partition {} for table {} in catalog {}",
+              partitionSpec,
+              identifier,
+              catalog.name(),
+              e);
+        }
+      }
+    }
+  }
+
+  // Returns a column-name -> string-value map for the partition, or null if any partition field
+  // uses a non-identity transform.
+  private static Map<String, String> toIdentityPartitionSpec(
+      StructLike partition, PartitionSpec spec) {
+    List<PartitionField> fields = spec.fields();
+    Map<String, String> result = Maps.newLinkedHashMap();
+    for (int i = 0; i < fields.size(); i++) {
+      PartitionField field = fields.get(i);
+      if (!field.transform().isIdentity()) {
+        return null;
+      }
+      Object value = partition.get(i, Object.class);
+      result.put(field.name(), value == null ? null : value.toString());
+    }
+    return result;
   }
 }

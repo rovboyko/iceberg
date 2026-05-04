@@ -319,6 +319,7 @@ class IcebergFilesCommitter extends AbstractStreamOperator<Void>
 
     commitOperation(
         dynamicOverwrite,
+        pendingResults.values(),
         summary,
         "dynamic partition overwrite",
         newFlinkJobId,
@@ -341,7 +342,14 @@ class IcebergFilesCommitter extends AbstractStreamOperator<Void>
             "Should have no referenced data files for append.");
         Arrays.stream(result.dataFiles()).forEach(appendFiles::appendFile);
       }
-      commitOperation(appendFiles, summary, "append", newFlinkJobId, operatorId, checkpointId);
+      commitOperation(
+          appendFiles,
+          pendingResults.values(),
+          summary,
+          "append",
+          newFlinkJobId,
+          operatorId,
+          checkpointId);
     } else {
       // To be compatible with iceberg format V2.
       for (Map.Entry<Long, WriteResult> e : pendingResults.entrySet()) {
@@ -362,13 +370,21 @@ class IcebergFilesCommitter extends AbstractStreamOperator<Void>
 
         Arrays.stream(result.dataFiles()).forEach(rowDelta::addRows);
         Arrays.stream(result.deleteFiles()).forEach(rowDelta::addDeletes);
-        commitOperation(rowDelta, summary, "rowDelta", newFlinkJobId, operatorId, e.getKey());
+        commitOperation(
+            rowDelta,
+            Lists.newArrayList(result),
+            summary,
+            "rowDelta",
+            newFlinkJobId,
+            operatorId,
+            e.getKey());
       }
     }
   }
 
   private void commitOperation(
       SnapshotUpdate<?> operation,
+      Iterable<WriteResult> writeResults,
       CommitSummary summary,
       String description,
       String newFlinkJobId,
@@ -400,6 +416,8 @@ class IcebergFilesCommitter extends AbstractStreamOperator<Void>
         checkpointId,
         durationMs);
     committerMetrics.commitDuration(durationMs);
+
+    SinkUtil.registerPartitions(tableLoader, table, writeResults);
   }
 
   @Override

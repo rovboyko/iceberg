@@ -42,6 +42,23 @@ public interface TableLoader extends Closeable, Serializable, Cloneable {
 
   Table loadTable();
 
+  /**
+   * Returns the underlying {@link Catalog} if this loader was created from one, or {@code null} for
+   * loaders that do not have a catalog (e.g. Hadoop tables loaded directly from a path).
+   */
+  default Catalog loadCatalog() {
+    return null;
+  }
+
+  /**
+   * Returns the {@link TableIdentifier} of the loaded table when one is available, or {@code null}
+   * for loaders that do not address tables by identifier (e.g. Hadoop tables loaded directly from a
+   * path).
+   */
+  default TableIdentifier identifier() {
+    return null;
+  }
+
   /** Clone a TableLoader */
   @SuppressWarnings({"checkstyle:NoClone", "checkstyle:SuperClone"})
   TableLoader clone();
@@ -131,6 +148,16 @@ public interface TableLoader extends Closeable, Serializable, Cloneable {
     public Table loadTable() {
       FlinkEnvironmentContext.init();
       return catalog.loadTable(TableIdentifier.parse(identifier));
+    }
+
+    @Override
+    public Catalog loadCatalog() {
+      return catalog;
+    }
+
+    @Override
+    public TableIdentifier identifier() {
+      return TableIdentifier.parse(identifier);
     }
 
     @Override
