@@ -34,6 +34,8 @@ import org.apache.iceberg.common.DynConstructors;
 import org.apache.iceberg.common.DynMethods;
 import org.apache.iceberg.exceptions.RuntimeIOException;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.hadoop.Configurable;
 import org.apache.iceberg.io.BulkDeletionFailureException;
 import org.apache.iceberg.io.FileIO;
@@ -48,6 +50,8 @@ import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.MapMaker;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
+import org.apache.iceberg.types.Conversions;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.util.Tasks;
 import org.apache.iceberg.util.ThreadPools;
@@ -146,6 +150,50 @@ public class CatalogUtil {
   }
 
   /**
+   * Drops all data and delete files belonging to a single partition across every snapshot
+   * referenced by TableMetadata.
+   *
+   * <p>Unlike {@link #dropTableData(FileIO, TableMetadata)}, this method does not delete manifests,
+   * manifest lists, statistics files, or the metadata.json — those reference the whole table and
+   * other partitions. Only the physical data and delete (positional + equality) files matching the
+   * partition are removed.
+   *
+   * <p>This walks all snapshots in the metadata, so historical snapshots that referenced the
+   * dropped partition's files will be left with dangling references. The caller is responsible for
+   * any time-travel implications, exactly as with {@link #dropTableData(FileIO, TableMetadata)}.
+   *
+   * <p>This is a no-op when {@code gc.enabled=false} or when {@code partitionSpec} is empty.
+   *
+   * @param io a FileIO to use for deletes
+   * @param metadata the TableMetadata to read manifests from
+   * @param partitionSpec partition field name -&gt; path-form (post-transform) string value, in the
+   *     same shape used by {@link Catalog#createPartition(TableIdentifier, Map)}; specs whose
+   *     fields are not all present as keys are silently skipped
+   */
+  public static void dropTablePartitionData(
+      FileIO io, TableMetadata metadata, Map<String, String> partitionSpec) {
+
+    if (partitionSpec == null || partitionSpec.isEmpty()) {
+      LOG.warn("Skipping partition data deletion: partition spec is empty");
+      return;
+    }
+
+    Set<ManifestFile> manifests = Sets.newHashSet();
+    for (Snapshot snapshot : metadata.snapshots()) {
+      Iterables.addAll(manifests, snapshot.allManifests(io));
+    }
+
+    LOG.info("{} manifests to scan for deleting partitions {}", manifests.size(), partitionSpec);
+    if (LOG.isDebugEnabled()) {
+      for (ManifestFile manifest : manifests) {
+        LOG.debug("Scanning manifest file: {} for deleting partitions", manifest.path());
+      }
+    }
+
+    deletePartitionFiles(io, manifests, metadata.specsById(), partitionSpec);
+  }
+
+  /**
    * Drops view metadata files referenced by ViewMetadata.
    *
    * <p>This should be called by dropView implementations
@@ -197,6 +245,73 @@ public class CatalogUtil {
                     e, "Failed to read manifest file: %s", manifest.path());
               }
             });
+  }
+
+  @SuppressWarnings("DangerousStringInternUsage")
+  private static void deletePartitionFiles(
+      FileIO io,
+      Set<ManifestFile> manifests,
+      Map<Integer, PartitionSpec> specsById,
+      Map<String, String> partitionSpec) {
+    Map<String, Boolean> deletedFiles =
+        new MapMaker().concurrencyLevel(ThreadPools.WORKER_THREAD_POOL_SIZE).weakKeys().makeMap();
+
+    Tasks.foreach(manifests)
+        .noRetry()
+        .suppressFailureWhenFinished()
+        .executeWith(ThreadPools.getWorkerPool())
+        .onFailure(
+            (manifest, exc) ->
+                LOG.warn(
+                    "Failed to read manifest {} while dropping partition; some files may be orphaned",
+                    manifest.path(),
+                    exc))
+        .run(
+            manifest -> {
+              PartitionSpec spec = specsById.get(manifest.partitionSpecId());
+              Expression filter = partitionFilter(spec, partitionSpec);
+              if (filter == Expressions.alwaysFalse()) {
+                return;
+              }
+
+              try (ManifestReader<?> reader =
+                  ManifestFiles.open(manifest, io, specsById).filterPartitions(filter)) {
+                List<String> pathsToDelete = Lists.newArrayList();
+                for (ManifestEntry<?> entry : reader.entries()) {
+                  String path = entry.file().location().intern();
+                  Boolean alreadyDeleted = deletedFiles.putIfAbsent(path, true);
+                  if (alreadyDeleted == null || !alreadyDeleted) {
+                    pathsToDelete.add(path);
+                  }
+                }
+
+                String type = reader.isDeleteManifestReader() ? "delete" : "data";
+                deleteFiles(io, pathsToDelete, type, false);
+              } catch (IOException e) {
+                throw new RuntimeIOException(
+                    e, "Failed to read manifest file: %s", manifest.path());
+              }
+            });
+  }
+
+  private static Expression partitionFilter(PartitionSpec spec, Map<String, String> partitionSpec) {
+    if (spec == null || spec.fields().isEmpty()) {
+      return Expressions.alwaysFalse();
+    }
+
+    Expression filter = Expressions.alwaysTrue();
+    for (PartitionField field : spec.fields()) {
+      String value = partitionSpec.get(field.name());
+      if (value == null && !partitionSpec.containsKey(field.name())) {
+        return Expressions.alwaysFalse();
+      }
+      Type sourceType = spec.schema().findType(field.sourceId());
+      Type resultType = field.transform().getResultType(sourceType);
+      Object typedValue = value == null ? null : Conversions.fromPartitionString(resultType, value);
+      filter = Expressions.and(filter, Expressions.equal(field.name(), typedValue));
+    }
+
+    return filter;
   }
 
   /**
