@@ -34,6 +34,8 @@ import org.apache.iceberg.common.DynConstructors;
 import org.apache.iceberg.common.DynMethods;
 import org.apache.iceberg.exceptions.RuntimeIOException;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.hadoop.Configurable;
 import org.apache.iceberg.io.BulkDeletionFailureException;
 import org.apache.iceberg.io.FileIO;
@@ -48,6 +50,8 @@ import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.MapMaker;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
+import org.apache.iceberg.types.Conversions;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.util.Tasks;
 import org.apache.iceberg.util.ThreadPools;
@@ -146,6 +150,69 @@ public class CatalogUtil {
   }
 
   /**
+   * Removes a single partition's data files from the table's current snapshot by committing a
+   * {@link DeleteFiles} operation.
+   *
+   * <p>After this commit, reads against the new current snapshot will not return rows from the
+   * partition. Older snapshots are not modified — they continue to reference the data files, so
+   * time-travel queries against them still work and the underlying files remain on disk until they
+   * are no longer referenced by any live snapshot (e.g. after {@code expireSnapshots}).
+   *
+   * <p>This is a no-op when the table has no current snapshot, when {@code partitionSpec} is empty
+   * or null, or when no data files in the current snapshot match the partition.
+   *
+   * @param table the table to commit against
+   * @param partitionSpec partition field name -&gt; path-form (post-transform) string value, in the
+   *     same shape used by {@link Catalog#createPartition(TableIdentifier, Map)}; specs whose
+   *     fields are not all present as keys are silently skipped
+   */
+  public static void dropTablePartition(Table table, Map<String, String> partitionSpec) {
+    if (partitionSpec == null || partitionSpec.isEmpty()) {
+      LOG.warn("Skipping partition drop: partition spec is empty");
+      return;
+    }
+
+    Snapshot current = table.currentSnapshot();
+    if (current == null) {
+      LOG.info("Skipping partition drop: table has no current snapshot");
+      return;
+    }
+
+    Map<Integer, PartitionSpec> specsById = table.specs();
+    Set<String> pathsToDrop = Sets.newHashSet();
+
+    for (ManifestFile manifest : current.dataManifests(table.io())) {
+      PartitionSpec spec = specsById.get(manifest.partitionSpecId());
+      Expression filter = partitionFilter(spec, partitionSpec);
+      if (filter == Expressions.alwaysFalse()) {
+        continue;
+      }
+
+      try (ManifestReader<DataFile> reader =
+          ManifestFiles.read(manifest, table.io(), specsById).filterPartitions(filter)) {
+        for (DataFile file : reader) {
+          pathsToDrop.add(file.location());
+        }
+      } catch (IOException e) {
+        throw new RuntimeIOException(e, "Failed to read manifest file: %s", manifest.path());
+      }
+    }
+
+    if (pathsToDrop.isEmpty()) {
+      LOG.info("No data files matched partition {}; nothing to drop", partitionSpec);
+      return;
+    }
+
+    DeleteFiles delete = table.newDelete();
+    for (String path : pathsToDrop) {
+      delete.deleteFile(path);
+    }
+    delete.commit();
+
+    LOG.info("Dropped {} data files for partition {}", pathsToDrop.size(), partitionSpec);
+  }
+
+  /**
    * Drops view metadata files referenced by ViewMetadata.
    *
    * <p>This should be called by dropView implementations
@@ -197,6 +264,26 @@ public class CatalogUtil {
                     e, "Failed to read manifest file: %s", manifest.path());
               }
             });
+  }
+
+  private static Expression partitionFilter(PartitionSpec spec, Map<String, String> partitionSpec) {
+    if (spec == null || spec.fields().isEmpty()) {
+      return Expressions.alwaysFalse();
+    }
+
+    Expression filter = Expressions.alwaysTrue();
+    for (PartitionField field : spec.fields()) {
+      String value = partitionSpec.get(field.name());
+      if (value == null && !partitionSpec.containsKey(field.name())) {
+        return Expressions.alwaysFalse();
+      }
+      Type sourceType = spec.schema().findType(field.sourceId());
+      Type resultType = field.transform().getResultType(sourceType);
+      Object typedValue = value == null ? null : Conversions.fromPartitionString(resultType, value);
+      filter = Expressions.and(filter, Expressions.equal(field.name(), typedValue));
+    }
+
+    return filter;
   }
 
   /**

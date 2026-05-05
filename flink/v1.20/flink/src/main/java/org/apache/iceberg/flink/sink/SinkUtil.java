@@ -161,10 +161,10 @@ public class SinkUtil {
    * snapshot, by calling {@link Catalog#createPartition(TableIdentifier, Map)} once per partition.
    *
    * <p>No-op when the table loader has no catalog or identifier (e.g. Hadoop-loaded tables), when
-   * the table is unpartitioned, or when the catalog's {@code createPartition} is the default
-   * no-op. Partitions whose spec includes a non-identity transform are skipped — the hook is meant
-   * for partitions that map directly to a column value. Failures are logged and never thrown so
-   * the Iceberg commit (which has already succeeded) is not affected.
+   * the table is unpartitioned, or when the catalog's {@code createPartition} is the default no-op.
+   * Partitions whose spec includes a non-identity transform are skipped — the hook is meant for
+   * partitions that map directly to a column value. Failures are logged and never thrown so the
+   * Iceberg commit (which has already succeeded) is not affected.
    */
   static void registerPartitions(
       TableLoader tableLoader, Table table, Iterable<WriteResult> writeResults) {
