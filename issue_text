@@ -1,0 +1,85 @@
+ ---
+  Title: Spark, Flink: Support ALTER TABLE ... DROP PARTITION syntax
+
+  ---
+  Feature Request / Improvement
+
+  Motivation
+
+  Iceberg has no SQL-level way to drop an existing partition from a table — neither in Spark nor in Flink. ALTER TABLE … DROP PARTITION is a standard Hive/Spark/Trino DDL statement that users coming from those
+  ecosystems expect to work, and not having it forces awkward workarounds whose intent does not match the on-disk partition layout.
+
+  How users drop a partition today
+
+  Spark — the only SQL option is a row-targeting DELETE keyed on the source column:
+
+  -- "drop" January 2024 from a table partitioned by months(ts)
+  DELETE FROM events
+  WHERE ts >= TIMESTAMP '2024-01-01'
+    AND ts <  TIMESTAMP '2024-02-01';
+
+  Problems:
+
+  - The table is partitioned by months(ts) (partition field ts_month), but the user has no SQL way to address that partition directly — they have to translate "January 2024" back into a half-open range on the
+  source column.
+  - The operation looks like a row-level delete in the snapshot summary; the partition-drop intent is lost.
+
+  Flink — no SQL path at all. DELETE is not supported by the Iceberg Flink catalog for batch or streaming. Users must drop into the Java/Scala Table API (table.newDelete().deleteFromRowFilter(...).commit()) or
+  move the operation outside SQL entirely.
+
+  Proposed feature
+
+  Add native support for the standard ALTER TABLE … DROP PARTITION syntax, addressing the partition field name (not the source column), in the same human-readable form Iceberg already writes to manifest
+  partition paths:
+
+  -- Spark 4.1 / Flink 2.1
+  ALTER TABLE events DROP PARTITION (ts_year  = '2024');
+  ALTER TABLE events DROP PARTITION (ts_month = '2024-01');
+  ALTER TABLE events DROP PARTITION (ts_day   = '2024-02-15');
+  ALTER TABLE events DROP PARTITION (ts_hour  = '2024-01-15-11');
+  ALTER TABLE events DROP PARTITION (id_bucket = 0);
+  ALTER TABLE events DROP PARTITION (region = 'eu', dt = '2024-01-01');
+
+  -- Atomic multi-partition drop (Spark, SupportsAtomicPartitionManagement)
+  ALTER TABLE events DROP PARTITION (data = 'b'), PARTITION (data = 'd');
+
+  -- Idempotent
+  ALTER TABLE events DROP IF EXISTS PARTITION (data = 'z');      -- Flink
+  ALTER TABLE events DROP PARTITION IF EXISTS (data = 'missing'); -- Spark
+
+  Why this matters for users
+
+  ┌──────────────────────────────────┬───────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────────────────────┐
+  │             Concern              │           DELETE FROM … WHERE … (today)           │                   ALTER TABLE … DROP PARTITION (proposed)                    │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤
+  │ SQL surface                      │ Spark only; engine-specific predicates            │ Standard Hive/Spark DDL; works in Spark and Flink                            │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤
+  │ Naming the partition             │ Source-column range arithmetic                    │ Direct partition-field name (ts_month, id_bucket, …)                         │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤
+  │ Bucket / truncate partitions     │ Cannot express cleanly in SQL                     │ id_bucket = 0 names the partition directly                                   │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤
+  │ Time-transform partitions        │ User computes a [lo, hi) range each time          │ Same "yyyy-MM"/"yyyy-MM-dd"/"yyyy-MM-dd-HH" form Iceberg writes to manifests │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤
+  │ Flink support                    │ Not available — must drop to Java API             │ Works as SQL                                                                 │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤
+  │ Snapshot summary / audit         │ Looks like a row-level delete                     │ Recorded as a partition drop                                                 │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤
+  │ Migration from Hive/Spark tables │ Pipelines using DROP PARTITION need rewriting     │ Drop-in source compatible                                                    │
+  ├──────────────────────────────────┼───────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────┤
+  │ Cost                             │ Metadata-only when predicate is partition-aligned │ Metadata-only by construction                                                │
+  └──────────────────────────────────┴───────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────┘
+
+  Implementation sketch (prototyped against main, Spark 4.1 + Flink 2.1)
+
+  - Spark 4.1 — SparkTable implements SupportsAtomicPartitionManagement. partitionSchema() exposes the partition fields (ts_day, id_bucket, …) with their human-readable types — StringType for
+  year/month/day/hour, integer for bucket, source type for identity/truncate. dropPartition(InternalRow) builds a transform-aware predicate (e.g. Expressions.equal(Expressions.day("ts"),
+  Transforms.parseHumanDay("2024-02-15"))) and commits it via DeleteFiles.deleteFromRowFilter(...) — a manifest-level, metadata-only operation.
+  - Flink 2.1 — FlinkCatalog.dropPartition(...) builds the same row filter and commits through the same DeleteFiles path. Flink's SQL parser already accepts ALTER TABLE … DROP [IF EXISTS] PARTITION (...).
+  - Public API addition — small, symmetric: new Transforms.parseHumanYear/Month/Day/Hour(String) → int static methods on org.apache.iceberg.transforms.Transforms, paired with the existing
+  TransformUtil.humanYear/Month/Day/Hour forward conversions. Centralizes the human-string ↔ int-ordinal logic so both engines (and any future consumer) share one source of truth.
+  - Safety — deleteFromRowFilter already runs the strict-projection check at commit, so partial-file deletes are rejected by Iceberg core; the new API surface cannot silently strand rows.
+  - Catalogs — no protocol change. Hive / Glue / JDBC / Nessie / REST see only a standard commitTransaction carrying a snapshot-level delete; nothing partition-aware needs to be added to any catalog.
+
+  Query engine
+
+  Spark, Flink (initial PR targets Spark 4.1 and Flink 2.1; backports to older Spark / Flink versions can follow separately).
